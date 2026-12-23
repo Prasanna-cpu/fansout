@@ -1,0 +1,90 @@
+spring:
+  application:
+    name: fansout
+
+  datasource:
+    password: ${DB_PASSWORD}
+    username: ${DB_USERNAME}
+    url:  jdbc:mysql://localhost:3306/fansoutdb
+
+  jpa:
+    hibernate:
+      ddl-auto: update
+
+    generate-ddl: true
+    show-sql: true
+    properties:
+      hibernate:
+        format_sql: true
+
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      repositories:
+        enabled: true
+
+
+feed:
+  async:
+    enabled: true
+
+    stream:
+      key: feed:events
+
+    publisher:
+      batch-size: 100
+      max-attempts: 10
+      fixed-delay-ms: 1000
+
+    consumer:
+      group: feed-workers
+      name: worker-1
+      batch-size: 100
+      max-processing-attempts: 5
+      dlq-stream-key: feed:events:dlq
+      reclaim-enabled: true
+      reclaim-fixed-delay-ms: 5000
+      reclaim-idle-ms: 30000
+      reclaim-batch-size: 50
+      fixed-delay-ms: 1000
+      recover-fixed-delay-ms: 5000
+
+management:
+  metrics:
+    distribution:
+      percentiles-histogram:
+        feedme.feed.home.latency: true
+        feedme.posts.create.latency: true
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
+  prometheus:
+    metrics:
+      export:
+        enabled: true
+
+resilience4j:
+  timelimiter:
+    instances:
+      feedCache:
+        timeoutDuration: 2s
+  circuitbreaker:
+    instances:
+      feedCache:
+        registerHealthIndicator: true
+        slidingWindowSize: 2
+        minimumNumberOfCalls: 2
+        failureRateThreshold: 50
+        waitDurationInOpenState: 30s
+        permittedNumberOfCallsInHalfOpenState: 3
+        slidingWindowType: COUNT_BASED
+
+
+jwt:
+  secret: ${JWT_SECRET}
+  header: ${JWT_HEADER}
