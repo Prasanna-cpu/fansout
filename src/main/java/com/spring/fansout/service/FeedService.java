@@ -13,9 +13,11 @@ import com.spring.fansout.models.User;
 import com.spring.fansout.repository.FollowRelationRepository;
 import com.spring.fansout.repository.PostRepository;
 import com.spring.fansout.repository.UserRepository;
+import com.spring.fansout.response.FeedItemResponse;
 import com.spring.fansout.response.TimelinePageResponse;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
@@ -71,20 +73,67 @@ public class FeedService  {
 
     }
 
+    private Optional<FeedSlice> adaptCacheFirstPage(Optional<TimelinePageResponse> cachedPage, Integer pageSize) {
+        if (cachedPage.isEmpty()) {
+            return Optional.empty();
+        }
+
+        TimelinePageResponse cachedPageResponse = cachedPage.get();
+        if(cachedPageResponse.getItems().size() < pageSize && cachedPageResponse.getNextCursor() != null){
+            return Optional.empty();
+        }
+
+        List<FeedItemResponse> itemResponses = cachedPageResponse.getItems().subList(0, pageSize);
+        FeedSlice slice = new FeedSlice(itemResponses, cachedPageResponse.getTotalItems() > itemResponses.size());
+        return Optional.of(slice);
+    }
+
     private Optional<FeedSlice> getCachedNormalHomeFeedSlice(String userId, FeedCursor pageCursor, Integer pageSize) {
-        // TODO: implement getCachedNormalHomeFeedSlice
-        return Optional.empty();
+        if (pageCursor == null){
+            feedMetricsService.recordHomeFeedCacheLookup("bypass_cursor");
+            return Optional.empty();
+        }
+
+        if (pageSize > FeedCacheService.DEFAULT_PAGE_SIZE){
+            feedMetricsService.recordHomeFeedCacheLookup("bypass_page_size");
+            return Optional.empty();
+        }
+
+        Optional<TimelinePageResponse> cachedPage = feedCacheService.getHomeFeed(userId);
+
+        if (cachedPage.isEmpty()){
+            feedMetricsService.recordHomeFeedCacheLookup("miss");
+            return Optional.empty();
+        }
+
+        Optional<FeedSlice> adapted = adaptCacheFirstPage(cachedPage, pageSize);
+        feedMetricsService.recordHomeFeedCacheLookup(adapted.isPresent() ? "hit" : "incomplete");
+        return adapted;
     }
 
-    private List<Post> fetchHomeFeedPosts(Set<String> nonHotAuthorIds, FeedCursor pageCursor, int i) {
-        // TODO: implement fetchHomeFeedPosts
-        return List.of();
+    private FeedItemResponse toFeedItem(Post post, String viewerId, Set<String> visibleAuthorIds) {
+        //TODO: implement toFeedItem
+        return new FeedItemResponse();
     }
 
-    private FeedSlice buildFeedSlice(List<Post> posts, Integer pageSize, String userId, Set<String> nonHotAuthorIds) {
-        // TODO: implement buildFeedSlice
-        return new FeedSlice();
+
+    private List<Post> fetchHomeFeedPosts(Set<String> authorIds, FeedCursor pageCursor, int fetchSize) {
+        PageRequest pageRequest = PageRequest.of(0, fetchSize);
+        if(pageCursor == null){
+            return postRepository.findByAuthor_IdInOrderByCreatedAtDescIdDesc(authorIds, pageRequest);
+        }
+        return postRepository.findHomeFeedPageAfterCursor(authorIds, pageCursor.getFeedCreatedAt(), pageCursor.getPostId(), pageRequest);
     }
+
+
+
+    private FeedSlice buildFeedSlice(List<Post> posts, Integer pageSize, String userId, Set<String> visibleAuthorIds) {
+        Boolean hasMore = posts.size() > pageSize;
+        List<Post> pagePosts = hasMore ? posts.subList(0, pageSize) : posts;
+        List<FeedItemResponse> pageItems = pagePosts.stream().map(post -> toFeedItem(post, userId, visibleAuthorIds)).toList();
+        return new FeedSlice(pageItems, hasMore);
+    }
+
 
     private NormalizedFeedSliceResult getNormalHomeFeedsSlice(String userId, Set<String> nonHotAuthorIds, FeedCursor pageCursor, Integer pageSize) {
         if(nonHotAuthorIds.isEmpty()){
