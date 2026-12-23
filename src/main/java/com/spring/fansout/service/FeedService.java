@@ -13,7 +13,7 @@ import org.springframework.transaction.annotation.Transactional;
 @Transactional(rollbackFor = {
         Exception.class,
         RuntimeException.class
-})
+}, readOnly = true)
 @Slf4j
 public class FeedService  {
 
@@ -22,7 +22,6 @@ public class FeedService  {
 
     private TimelinePageResponse getHomeFeed(String userId, String cursor, Integer limit){
         long startAtNanos = feedMetricsService.startTimer();
-
 
     }
 

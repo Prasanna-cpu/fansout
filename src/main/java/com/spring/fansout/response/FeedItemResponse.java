@@ -21,4 +21,6 @@ public class FeedItemResponse {
     public Double rankingScore;
     public String deliveryStrategy;
     public String rankingReason;
+
+
 }
