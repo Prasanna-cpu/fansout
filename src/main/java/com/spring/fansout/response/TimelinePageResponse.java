@@ -17,6 +17,6 @@ public class TimelinePageResponse {
     private String timeLineOwnerId;
     private TimelineMode mode;
     private Integer totalItems;
-    private List<TimelinePageResponse> items;
+    private List<FeedItemResponse> items;
     private String nextCursor;
 }
