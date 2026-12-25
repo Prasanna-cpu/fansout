@@ -1,12 +1,10 @@
 package com.spring.fansout.service;
 
 
-import com.spring.fansout.dto.FeedCursor;
-import com.spring.fansout.dto.FeedSlice;
-import com.spring.fansout.dto.NormalizedFeedSliceResult;
-import com.spring.fansout.dto.VisibleAuthors;
+import com.spring.fansout.dto.*;
 import com.spring.fansout.enums.TimelineMode;
 import com.spring.fansout.exception.ObjectNotFoundException;
+import com.spring.fansout.mapper.UserMapper;
 import com.spring.fansout.models.FollowRelation;
 import com.spring.fansout.models.Post;
 import com.spring.fansout.models.User;
@@ -18,14 +16,14 @@ import com.spring.fansout.response.TimelinePageResponse;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Optional;
-import java.util.Set;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.*;
 
 @Service
 @RequiredArgsConstructor
@@ -35,6 +33,10 @@ import java.util.Set;
 }, readOnly = true)
 @Slf4j
 public class FeedService  {
+
+    private static final Comparator<FeedItemResponse> FEED_ORDER = Comparator
+            .comparing(FeedItemResponse::getCreatedAt)
+            .thenComparing(FeedItemResponse::getPostId).reversed();
 
     private final UserRepository userRepository;
     private final FeedMetricsService feedMetricsService;
@@ -112,8 +114,35 @@ public class FeedService  {
     }
 
     private FeedItemResponse toFeedItem(Post post, String viewerId, Set<String> visibleAuthorIds) {
-        //TODO: implement toFeedItem
-        return new FeedItemResponse();
+
+        User author = post.getAuthor();
+
+        double freshnessWindow = 600.0;
+        Double recencyScore = 1.0 - Duration.between(post.getPostCreatedAt(), Instant.now()).toMinutes() / freshnessWindow;
+
+        double hotUserPenalty = author.getHotUser() == true ? 0.15 : 0.0;
+
+        Double affinityBoost = visibleAuthorIds.contains(author.getId()) && viewerId.equals(author.getId()) ? 0.0 : 0.2;
+
+        Double rankingScore = Math.round((recencyScore + affinityBoost - hotUserPenalty) * 100.0) / 100.0;
+
+        String deliveryStrategy = author.getHotUser() ? "hybrid-pull" : "fan-out-on-write";
+
+        String rankingReason = author.getHotUser() ? "Hot-user content is blended with a pull based bias to reduce write amplifications" :
+                "Recent content from followed accounts is promoted for freshness and affinity";
+
+
+        return new FeedItemResponse(
+                post.getId(),
+                author.getId(),
+                author.getHandle(),
+                author.getFullName(),
+                post.getContent(),
+                post.getPostCreatedAt(),
+                rankingScore,
+                deliveryStrategy,
+                rankingReason
+        );
     }
 
 
@@ -170,8 +199,133 @@ public class FeedService  {
         return new NormalizedFeedSliceResult(slice, "miss");
     }
 
-    private TimelinePageResponse getHomeFeed(String userId, String cursor, Integer limit){
-        long startAtNanos = feedMetricsService.startTimer();
+    private FeedSlice getHotHomeFeedSlice(String userId,  Set<String> hotAuthorIds, FeedCursor pageCursor, Integer pageSize) {
+        if(hotAuthorIds.isEmpty()){
+            return new FeedSlice(List.of(), false);
+        }
+
+        List<Post> posts = fetchHomeFeedPosts(hotAuthorIds, pageCursor, pageSize + 1);
+        return buildFeedSlice(posts, pageSize, userId, hotAuthorIds);
+    }
+
+    private String determineMergeMode(FeedSlice normalSlice, FeedSlice hotSlice) {
+        boolean hasNormal = !normalSlice.getItems().isEmpty();
+        boolean hasHot = !hotSlice.getItems().isEmpty();
+
+        if (hasNormal && hasHot) {
+            return "mixed";
+        }
+
+        if (hasNormal) {
+            return "normal_only";
+        }
+
+        if (hasHot) {
+            return "hot_only";
+        }
+
+        return "empty";
+    }
+
+    private TimelinePageResponse mergeHomeFeedSlices(String userId, Integer totalItems, Integer pageSize, FeedSlice normalSlice, FeedSlice hotSlice) {
+        List<FeedItemResponse> mergedItems = new ArrayList<>(pageSize + 1);
+
+        int normalIndex = 0;
+        int hotIndex = 0;
+        int normalItemsUsed = 0;
+        int hotItemsUsed = 0;
+
+        while (mergedItems.size() < pageSize + 1
+                && (normalIndex < normalSlice.getItems().size() ||
+                hotIndex < hotSlice.getItems().size())
+        ) {
+
+            FeedItemResponse nextNormal = normalIndex < normalSlice.getItems().size()
+                    ? normalSlice.getItems().get(normalIndex) : null;
+
+            FeedItemResponse nextHot = hotIndex < hotSlice.getItems().size()
+                    ? hotSlice.getItems().get(hotIndex) : null;
+
+            /*
+            compare(a, b)
+            returns:
+            - -ve => a should come before b
+            -   0 => they are equal in sort order
+            - +ve => a should come after b
+
+             */
+            if (nextHot == null || (nextNormal != null && FEED_ORDER.compare(nextNormal, nextHot) <= 0)) {
+                mergedItems.add(nextNormal);
+                normalIndex++;
+                normalItemsUsed++;
+            } else {
+                mergedItems.add(nextHot);
+                hotIndex++;
+                hotItemsUsed++;
+            }
+        }
+
+        boolean hasMore = mergedItems.size() > pageSize
+                || normalIndex < normalSlice.getItems().size()
+                || hotIndex < hotSlice.getItems().size()
+                || normalSlice.getHasMore()
+                || hotSlice.getHasMore();
+
+        List<FeedItemResponse> pageItems = mergedItems.size() > pageSize ? mergedItems.subList(0, pageSize)
+                : mergedItems;
+
+        String nextCursor = hasMore && !pageItems.isEmpty()
+                ? FeedCursorCodec.encode(pageItems.getLast())
+                : null;
+
+        feedMetricsService.recordHomeFeedMerge(determineMergeMode(normalSlice, hotSlice),
+                normalItemsUsed, hotItemsUsed);
+
+        return new TimelinePageResponse(
+                userId,
+                TimelineMode.HOME,
+                totalItems,
+                pageItems,
+                nextCursor
+        );
+    }
+
+    private List<Post> fetchUserFeedPosts(String userId, FeedCursor pageCursor, int fetchSize) {
+        PageRequest pageRequest = PageRequest.of(0, fetchSize);
+        if (pageCursor == null) {
+            return postRepository.findByAuthor_IdOrderByCreatedAtDescIdDesc(userId, pageRequest);
+        }
+
+        return postRepository.findUserFeedPageAfterCursor(userId, pageCursor.getFeedCreatedAt(), pageCursor.getPostId(),
+                pageRequest);
+
+    }
+
+    private TimelinePageResponse buildTimelinePage(String timelineOwnerId, TimelineMode mode,
+                                                   List<Post> posts, int totalItems, int pageSize) {
+        boolean hasMore = posts.size() > pageSize;
+        List<Post> pagePosts = hasMore ? posts.subList(0, pageSize) : posts;
+
+        List<FeedItemResponse> pageItems = pagePosts.stream()
+                .map(post -> toFeedItem(post, timelineOwnerId, Set.of(timelineOwnerId)))
+                .toList();
+
+        String nextCursor = hasMore && !pageItems.isEmpty()
+                ? FeedCursorCodec.encode(pageItems.getLast())
+                : null;
+
+        return new TimelinePageResponse(timelineOwnerId, mode, totalItems, pageItems, nextCursor);
+    }
+
+    public List<UserDTO> getUsers() {
+        return userRepository.findAll(Sort.by("id")).stream()
+                .map(UserMapper::mapToUserDTO)
+                .toList();
+    }
+
+
+    public TimelinePageResponse getHomeFeed(String userId, String cursor, Integer limit){
+        long startedAtNanos = feedMetricsService.startTimer();
         Integer pageSize = normalizeLimit(limit);
 
         feedMetricsService.recordHomeFeedRequestPageSize(limit, pageSize);
@@ -185,7 +339,20 @@ public class FeedService  {
 
             NormalizedFeedSliceResult feedSliceResult = getNormalHomeFeedsSlice(viewer.getId(), visibleAuthors.getNonHotAuthorIds(), pageCursor, pageSize);
 
-            return new TimelinePageResponse();
+            FeedSlice hotSlice = getHotHomeFeedSlice(viewer.getId(), visibleAuthors.getHotAuthorIds(),
+                    pageCursor, pageSize);
+
+            int totalItems = Math.toIntExact(postRepository.countByAuthor_IdIn(visibleAuthors.getAllAuthorIds()));
+
+            TimelinePageResponse response = mergeHomeFeedSlices(userId, totalItems, pageSize,
+                    feedSliceResult.getSlice(), hotSlice);
+
+            feedMetricsService.recordHomeFeedRequest(startedAtNanos, feedSliceResult.getCacheOutcome(),
+                    determineMergeMode(feedSliceResult.getSlice(), hotSlice),
+                    response.getNextCursor() != null,
+                    response.getItems().size()
+            );
+            return response;
 
 
         } catch (ResponseStatusException e) {
@@ -193,6 +360,40 @@ public class FeedService  {
             throw e;
         }
 
+    }
+
+
+    public TimelinePageResponse getUserFeed(String userId, String cursor, Integer limit){
+        long startedAtNanos = feedMetricsService.startTimer();
+        Integer pageSize = normalizeLimit(limit);
+
+        feedMetricsService.recordUserFeedRequestPageSize(limit, pageSize);
+
+        try{
+
+            boolean doesUserExist = userRepository.existsById(userId);
+            if (!doesUserExist) {
+                throw new ObjectNotFoundException("User not found with id: " + userId);
+            }
+
+            FeedCursor pageCursor = FeedCursorCodec.parse(cursor);
+
+            List<Post> posts = fetchUserFeedPosts(userId, pageCursor, pageSize + 1);
+            int totalItems = Math.toIntExact(postRepository.countByAuthor_Id(userId));
+
+            TimelinePageResponse response = buildTimelinePage(userId, TimelineMode.USER, posts, totalItems, pageSize);
+
+            feedMetricsService.recordUserFeedRequest(startedAtNanos, response.getNextCursor() != null, response.getItems().size());
+            return response;
+
+
+        } catch (ResponseStatusException e) {
+            feedMetricsService.recordServiceErrors(
+                    "get_user_feed",
+                    e.getStatusCode().toString()
+            );
+            throw e;
+        }
     }
 
     private Integer normalizeLimit(Integer limit) {
