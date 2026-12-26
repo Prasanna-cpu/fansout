@@ -45,6 +45,12 @@ public class FeedCacheService {
         feedMetricsService.recordCacheMutation("write_first_page");
     }
 
+    @CircuitBreaker(name = "feedCache", fallbackMethod = "evictHomeFeedFallback")
+    public void evictHomeFeed(String userId) {
+        redisTemplate.delete(homeFeedKey(userId));
+        feedMetricsService.recordCacheMutation("evict");
+    }
+
     private String homeFeedKey(String userId) {
         return "feed:home:" + userId;
     }

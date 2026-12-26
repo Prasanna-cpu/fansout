@@ -31,10 +31,15 @@ public class Post extends BaseEntity implements Serializable {
     @Column(nullable = false)
     private Instant postCreatedAt;
 
-    public Post(String id, User author, String content) {
-        this.id = id;
-        this.author = author;
+//    public Post(String id, User author, String content) {
+//        this.id = id;
+//        this.author = author;
+//        this.content = content;
+//    }
+
+    public Post(User author, String content){
         this.content = content;
+        this.author = author;
     }
 
 

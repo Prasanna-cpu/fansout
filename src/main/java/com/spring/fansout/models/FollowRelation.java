@@ -14,17 +14,23 @@ import java.io.Serializable;
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 public class FollowRelation extends BaseEntity implements Serializable {
 
-    @Embedded
+    @EmbeddedId
     private FollowRelationId id;
 
-    @Column(name = "follower_id", nullable = false)
+    @JoinColumn(name = "follower_id", nullable = false)
     @MapsId("followerId")
     @ManyToOne(fetch = FetchType.LAZY, optional = false)
     private User follower;
 
-    @Column(name = "target_user_id", nullable = false)
+    @JoinColumn(name = "target_user_id", nullable = false)
     @MapsId("targetUserId")
     @ManyToOne(fetch = FetchType.LAZY, optional = false)
     private User targetUser;
+
+    public FollowRelation(User follower, User targetUser) {
+        this.id = new FollowRelationId(follower.getId(), targetUser.getId());
+        this.follower = follower;
+        this.targetUser = targetUser;
+    }
 
 }
